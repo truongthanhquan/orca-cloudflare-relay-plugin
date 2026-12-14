@@ -81,7 +81,7 @@ test('validates hostnames and zone candidates', () => {
   assert.deepEqual(zoneCandidates('a.b.example.com'), ['a.b.example.com', 'b.example.com', 'example.com'])
 })
 
-function fakeCloudflare({ dns = [] } = {}) {
+function fakeCloudflare({ dns = [], tunnels = [], configs = {} } = {}) {
   const calls = []
   const fetchImpl = async (url, init) => {
     const path = url.replace('https://api.cloudflare.com/client/v4', '')
@@ -90,9 +90,13 @@ function fakeCloudflare({ dns = [] } = {}) {
     let result
     if (method === 'GET' && path.startsWith('/zones?name=example.com')) result = [{ id: 'zone1', name: 'example.com', account: { id: 'acct1' } }]
     else if (method === 'GET' && path.startsWith('/zones?')) result = []
-    else if (method === 'GET' && path.startsWith('/accounts/acct1/cfd_tunnel?')) result = []
+    else if (method === 'GET' && path.startsWith('/accounts/acct1/cfd_tunnel?')) {
+      const name = new URLSearchParams(path.split('?')[1]).get('name')
+      result = name ? tunnels.filter((tunnel) => tunnel.name === name) : tunnels
+    } else if (method === 'GET' && path.endsWith('/configurations')) result = { config: configs[path.split('/')[4]] ?? null }
     else if (method === 'POST' && path === '/accounts/acct1/cfd_tunnel') result = { id: 'tun1', name: 'orca-desktop' }
     else if (method === 'PUT' && path.endsWith('/configurations')) result = {}
+    else if (method === 'PUT' && path.startsWith('/zones/zone1/dns_records/')) result = {}
     else if (method === 'GET' && path.startsWith('/zones/zone1/dns_records?')) result = dns
     else if (method === 'POST' && path === '/zones/zone1/dns_records') result = { id: 'rec1' }
     else if (method === 'GET' && path.endsWith('/token')) result = 'tunnel-token'
@@ -114,12 +118,64 @@ test('provisions a free-plan named tunnel pointing at the local Orca port', asyn
   assert.equal(dns.body.proxied, true)
 })
 
-test('refuses to overwrite an unrelated DNS record', async () => {
-  const { request } = fakeCloudflare({ dns: [{ id: 'r', type: 'A', name: 'orca.example.com', content: '1.2.3.4' }] })
-  await assert.rejects(
-    provisionNamedTunnel({ request, hostname: 'orca.example.com', tunnelName: 'orca-desktop', port: 6768 }),
-    /already has a DNS record/
-  )
+const writes = (calls) => calls.filter((call) => call.method !== 'GET')
+const provision = (request) => provisionNamedTunnel({ request, hostname: 'orca.example.com', tunnelName: 'orca-desktop', port: 6768 })
+
+test('refuses to overwrite an unrelated DNS record, before routing the tunnel', async () => {
+  const { calls, request } = fakeCloudflare({ dns: [{ id: 'r', type: 'A', name: 'orca.example.com', content: '1.2.3.4' }] })
+  await assert.rejects(provision(request), /already has a DNS record/)
+  assert.deepEqual(writes(calls), [], 'no tunnel, route or DNS record was written')
+})
+
+test('refuses a hostname whose CNAME points at another Cloudflare Tunnel', async () => {
+  const { calls, request } = fakeCloudflare({
+    tunnels: [{ id: 'other', name: 'homelab', remote_config: false }],
+    dns: [{ id: 'r', type: 'CNAME', name: 'orca.example.com', content: 'other.cfargotunnel.com', proxied: true }]
+  })
+  await assert.rejects(provision(request), /already points at the Cloudflare Tunnel "homelab"/)
+  assert.deepEqual(writes(calls), [])
+})
+
+test('refuses a CNAME to an unknown tunnel that the plugin did not create', async () => {
+  const { calls, request } = fakeCloudflare({
+    dns: [{ id: 'r', type: 'CNAME', name: 'orca.example.com', content: 'gone.cfargotunnel.com', proxied: true }]
+  })
+  await assert.rejects(provision(request), /already points at another Cloudflare Tunnel/)
+  assert.deepEqual(writes(calls), [])
+})
+
+test('refuses a hostname another tunnel routes, even before its DNS record exists', async () => {
+  const { calls, request } = fakeCloudflare({
+    tunnels: [{ id: 'other', name: 'homelab', remote_config: true }],
+    configs: { other: { ingress: [{ hostname: 'Orca.Example.com', service: 'http://localhost:8080' }, { service: 'http_status:404' }] } }
+  })
+  await assert.rejects(provision(request), /"homelab" already routes orca\.example\.com/)
+  assert.deepEqual(writes(calls), [])
+})
+
+test('will not take over a locally managed tunnel that has the plugin\'s tunnel name', async () => {
+  const { calls, request } = fakeCloudflare({ tunnels: [{ id: 'tunL', name: 'orca-desktop', remote_config: false }] })
+  await assert.rejects(provision(request), /managed by a local cloudflared config/)
+  assert.deepEqual(writes(calls), [])
+})
+
+test('reuses its own tunnel and DNS record without rewriting DNS', async () => {
+  const { calls, request } = fakeCloudflare({
+    tunnels: [{ id: 'tun1', name: 'orca-desktop', remote_config: true }],
+    configs: { tun1: { ingress: [{ hostname: 'orca.example.com', service: 'http://127.0.0.1:6768' }] } },
+    dns: [{ id: 'r', type: 'CNAME', name: 'orca.example.com', content: 'TUN1.cfargotunnel.com', proxied: true }]
+  })
+  assert.equal((await provision(request)).tunnelId, 'tun1')
+  assert.deepEqual(writes(calls).map((call) => call.method + ' ' + call.path), ['PUT /accounts/acct1/cfd_tunnel/tun1/configurations'])
+})
+
+test('re-points its own DNS record left behind by a deleted tunnel', async () => {
+  const { calls, request } = fakeCloudflare({
+    dns: [{ id: 'r', type: 'CNAME', name: 'orca.example.com', content: 'deleted.cfargotunnel.com', proxied: true, comment: 'Orca Cloudflare Relay plugin' }]
+  })
+  await provision(request)
+  const put = calls.find((call) => call.method === 'PUT' && call.path === '/zones/zone1/dns_records/r')
+  assert.equal(put.body.content, 'tun1.cfargotunnel.com')
 })
 
 test('renders a QR code as SVG', () => {

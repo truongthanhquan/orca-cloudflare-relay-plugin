@@ -94,7 +94,10 @@ Orca Mobile ──wss──▶ Cloudflare edge ──tunnel──▶ cloudflared
 
 For **your domain**, the plugin creates (or reuses) a remotely managed tunnel, routes
 `hostname → http://127.0.0.1:<port>`, and adds a proxied CNAME to `<tunnel>.cfargotunnel.com`.
-It never overwrites an existing non-tunnel record. Token permissions: Account · Cloudflare Tunnel
+Before it creates or changes anything, it checks read-only that the hostname is free: no DNS record
+other than its own CNAME, and no other tunnel in the account routing it. It never repoints a record
+that belongs to another tunnel or service, and never takes over a locally managed tunnel that happens
+to have its tunnel name. Token permissions: Account · Cloudflare Tunnel
 · Edit, Zone · DNS · Edit and Zone · Zone · Read.
 
 A **quick tunnel** cannot keep its address. That is how Cloudflare's anonymous `trycloudflare.com`
